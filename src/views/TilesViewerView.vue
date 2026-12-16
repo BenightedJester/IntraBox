@@ -5,7 +5,7 @@ import { ElMessage } from 'element-plus'
 import * as Cesium from 'cesium'
 import 'cesium/Build/Cesium/Widgets/widgets.css'
 import { useLanStore } from '../stores/lan'
-import { formatBytes, downloadDataUrl } from '../utils/format'
+import { formatBytes, downloadDataUrl, copyText } from '../utils/format'
 import { sourceEntryUrl, sourceFromUrl, sourceFromHistory, historyEntryUrl, tryFetchShareIndex } from '../utils/viewerSource'
 import type { ViewerSource, HistoryEntry } from '../shared/lan-types'
 import OpenFromLanDialog from '../components/OpenFromLanDialog.vue'
@@ -55,9 +55,23 @@ const settings = reactive({
   lighting: false,
   autoRotate: false,
   rotateSpeed: 1,
+  /** 坐标拾取：单击落点记录经度/纬度/高度，光标实时坐标；默认关闭 */
+  pickEnabled: false,
 })
 
 const hasTiles = computed(() => !!source.value && !loading.value && !errorMsg.value)
+
+// ---------------- 坐标拾取 ----------------
+interface PickRecord {
+  id: number
+  lines: string[]
+  copy: string
+}
+const picks = ref<PickRecord[]>([])
+const hoverCoord = ref('')
+let pickSeq = 0
+let lastHoverAt = 0
+const pickMarkers = new Map<number, Cesium.Entity>()
 
 let viewer: Cesium.Viewer | null = null
 let tileset: Cesium.Cesium3DTileset | null = null
@@ -142,6 +156,8 @@ onMounted(async () => {
     if (wheelTimer) window.clearTimeout(wheelTimer)
     wheelTimer = window.setTimeout(() => { interacting = false }, 900)
   }, Cesium.ScreenSpaceEventType.WHEEL)
+  handler.setInputAction(onPickClick, Cesium.ScreenSpaceEventType.LEFT_CLICK)
+  handler.setInputAction(onPickMove, Cesium.ScreenSpaceEventType.MOUSE_MOVE)
 
   scene.preRender.addEventListener(orbitStep)
 
@@ -316,7 +332,131 @@ function removeTileset() {
   stats.total = 0
   stats.pending = 0
   stats.memory = 0
+  clearPicks()
 }
+
+// ---------------- 坐标拾取实现 ----------------
+/** 依次尝试：深度拾取（模型/点云表面）→ 地球表面 → 椭球面 */
+function pickCartesian(position: Cesium.Cartesian2): Cesium.Cartesian3 | undefined {
+  if (!viewer) return undefined
+  const scene = viewer.scene
+  const feature = scene.pick(position)
+  if (Cesium.defined(feature) && scene.pickPositionSupported) {
+    const c = scene.pickPosition(position)
+    if (Cesium.defined(c) && Number.isFinite(c.x) && Number.isFinite(c.y) && Number.isFinite(c.z)) return c
+  }
+  if (!localMode.value && scene.globe.show) {
+    const ray = viewer.camera.getPickRay(position)
+    const onGlobe = ray ? scene.globe.pick(ray, scene) : undefined
+    if (onGlobe) return onGlobe
+    return viewer.camera.pickEllipsoid(position, scene.globe.ellipsoid) ?? undefined
+  }
+  return undefined
+}
+
+function describePoint(c: Cesium.Cartesian3): { lines: string[]; copy: string } {
+  if (localMode.value) {
+    const f = (n: number) => n.toFixed(2)
+    return {
+      lines: [`X ${f(c.x)}`, `Y ${f(c.y)}`, `Z ${f(c.z)} m`],
+      copy: `${f(c.x)},${f(c.y)},${f(c.z)}`,
+    }
+  }
+  const carto = Cesium.Cartographic.fromCartesian(c)
+  const lon = Cesium.Math.toDegrees(carto.longitude)
+  const lat = Cesium.Math.toDegrees(carto.latitude)
+  return {
+    lines: [`经度 ${lon.toFixed(6)}°`, `纬度 ${lat.toFixed(6)}°`, `高度 ${carto.height.toFixed(2)} m`],
+    copy: `${lon.toFixed(6)},${lat.toFixed(6)},${carto.height.toFixed(2)}`,
+  }
+}
+
+function onPickClick(movement: { position: Cesium.Cartesian2 }) {
+  if (!settings.pickEnabled || !hasTiles.value || !viewer) return
+  const c = pickCartesian(movement.position)
+  if (!c) return
+  const id = ++pickSeq
+  const desc = describePoint(c)
+  const marker = viewer.entities.add({
+    position: c,
+    point: {
+      pixelSize: 9,
+      color: Cesium.Color.fromCssColorString('#17c98a'),
+      outlineColor: Cesium.Color.fromCssColorString('#070a12'),
+      outlineWidth: 2,
+      disableDepthTestDistance: Number.POSITIVE_INFINITY,
+    },
+    label: {
+      text: `#${id}`,
+      font: '600 11px sans-serif',
+      fillColor: Cesium.Color.fromCssColorString('#e8edf8'),
+      outlineColor: Cesium.Color.fromCssColorString('#070a12'),
+      outlineWidth: 3,
+      style: Cesium.LabelStyle.FILL_AND_OUTLINE,
+      pixelOffset: new Cesium.Cartesian2(0, -14),
+      verticalOrigin: Cesium.VerticalOrigin.BOTTOM,
+      disableDepthTestDistance: Number.POSITIVE_INFINITY,
+    },
+  })
+  pickMarkers.set(id, marker)
+  picks.value.unshift({ id, ...desc })
+  // 最多保留 30 条，超出移除最旧记录及其标记
+  while (picks.value.length > 30) {
+    const old = picks.value.pop()
+    if (old) removeMarker(old.id)
+  }
+}
+
+function onPickMove(movement: { endPosition: Cesium.Cartesian2 }) {
+  // 实时坐标条常开（不受点击拾取开关影响），仅无瓦片时清空
+  if (!hasTiles.value) {
+    hoverCoord.value = ''
+    return
+  }
+  const now = performance.now()
+  if (now - lastHoverAt < 90) return
+  lastHoverAt = now
+  const c = pickCartesian(movement.endPosition)
+  if (!c) {
+    hoverCoord.value = ''
+    return
+  }
+  const d = describePoint(c)
+  hoverCoord.value = d.lines.join(' · ')
+}
+
+function removeMarker(id: number) {
+  const marker = pickMarkers.get(id)
+  if (marker && viewer && !viewer.isDestroyed()) viewer.entities.remove(marker)
+  pickMarkers.delete(id)
+}
+
+function removePick(id: number) {
+  picks.value = picks.value.filter((p) => p.id !== id)
+  removeMarker(id)
+}
+
+function clearPicks() {
+  for (const id of [...pickMarkers.keys()]) removeMarker(id)
+  picks.value = []
+  hoverCoord.value = ''
+}
+
+async function copyPick(p: PickRecord) {
+  if (await copyText(p.copy)) ElMessage.success('坐标已复制')
+  else ElMessage.warning('复制失败')
+}
+
+async function copyAllPicks() {
+  if (!picks.value.length) return
+  const text = picks.value.slice().reverse().map((p) => p.copy).join('\n')
+  if (await copyText(text)) ElMessage.success(`已复制 ${picks.value.length} 条坐标`)
+  else ElMessage.warning('复制失败')
+}
+
+watch([() => settings.pickEnabled, hasTiles], ([on, ready]) => {
+  if (viewer && !viewer.isDestroyed()) viewer.canvas.style.cursor = on && ready ? 'crosshair' : ''
+})
 
 // ---------------- 面板控件应用 ----------------
 function applyTilesetDisplay() {
@@ -454,6 +594,13 @@ if (new URLSearchParams(location.search).has('debug')) {
     get localMode() {
       return localMode.value
     },
+    get picks() {
+      return picks.value
+    },
+    get hoverCoord() {
+      return hoverCoord.value
+    },
+    pickCartesian,
     openSource,
     openHistory,
   }
@@ -534,13 +681,21 @@ if (new URLSearchParams(location.search).has('debug')) {
           </div>
         </div>
 
-        <!-- 左下统计 HUD -->
-        <div v-if="hasTiles" class="stage-hud">
-          <div class="hud-item"><b>{{ stats.loaded }}</b>已加载瓦片</div>
-          <div class="hud-item"><b>{{ stats.total }}</b>瓦片总数</div>
-          <div class="hud-item"><b>{{ stats.pending }}</b>待加载</div>
-          <div class="hud-item"><b>{{ formatBytes(stats.memory) }}</b>显存占用</div>
-          <div v-if="failedCount > 0" class="hud-item hud-item--warn"><b>{{ failedCount }}</b>加载失败</div>
+        <!-- 底部统一信息条：统计 + 光标坐标 -->
+        <div v-if="hasTiles" class="stage-bar">
+          <div class="bar-stats">
+            <span class="bar-stat" title="瓦片总数"><b>{{ stats.total }}</b>总数</span>
+            <span class="bar-stat" title="已加载瓦片"><b>{{ stats.loaded }}</b>已加载</span>
+            <span class="bar-stat" title="待加载"><b>{{ stats.pending }}</b>待加载</span>
+            <span v-if="failedCount > 0" class="bar-stat bar-stat--warn" title="加载失败"><b>{{ failedCount }}</b>失败</span>
+            <span class="bar-stat" title="显存占用"><b>{{ formatBytes(stats.memory) }}</b>显存</span>
+          </div>
+          <span class="bar-sep" />
+          <div class="bar-coord" :class="{ 'bar-coord--idle': !hoverCoord }">
+            <el-icon :size="13"><Location /></el-icon>
+            <span v-if="hoverCoord">{{ hoverCoord }}</span>
+            <span v-else>移动光标读取坐标</span>
+          </div>
         </div>
       </div>
 
@@ -607,6 +762,27 @@ if (new URLSearchParams(location.search).has('debug')) {
               <el-slider v-model="settings.rotateSpeed" :min="0.2" :max="6" :step="0.1" size="small" :disabled="!tileset" />
             </div>
             <el-button size="small" :icon="'Aim'" :disabled="!hasTiles" @click="resetView" style="width: 100%">定位到瓦片</el-button>
+          </section>
+
+          <section class="panel__section">
+            <div class="panel__heading">坐标拾取</div>
+            <div class="ctrl-inline ctrl-inline--wide"><label>单击记录坐标点</label><el-switch v-model="settings.pickEnabled" size="small" /></div>
+            <p class="panel__note">{{ localMode ? '局部坐标模式：显示模型 X / Y / Z' : '光标实时读取坐标；开启开关后单击记录。高度为 WGS84 椭球高（非海拔）' }}</p>
+            <div v-if="picks.length" class="pick-list">
+              <div v-for="p in picks" :key="p.id" class="pick-item">
+                <span class="pick-item__idx">{{ p.id }}</span>
+                <div class="pick-item__body">
+                  <span v-for="(ln, i) in p.lines" :key="i" :class="i === p.lines.length - 1 ? 'pick-item__h' : 'pick-item__ll'">{{ ln }}</span>
+                </div>
+                <el-button text size="small" :icon="'CopyDocument'" title="复制坐标" @click="copyPick(p)" />
+                <el-button text size="small" :icon="'Delete'" title="删除" @click="removePick(p.id)" />
+              </div>
+            </div>
+            <p v-else class="panel__note pick-empty">{{ settings.pickEnabled ? '单击场景即可记录坐标点' : '打开开关后单击场景记录坐标' }}</p>
+            <div v-if="picks.length" class="panel__btns pick-actions">
+              <el-button size="small" :icon="'CopyDocument'" @click="copyAllPicks">复制全部</el-button>
+              <el-button size="small" :icon="'Delete'" @click="clearPicks">清空</el-button>
+            </div>
           </section>
 
           <section class="panel__section">
@@ -866,34 +1042,146 @@ if (new URLSearchParams(location.search).has('debug')) {
   background: rgba(23, 201, 138, 0.14);
 }
 
-.stage-hud {
+.stage-bar {
   position: absolute;
   left: 16px;
+  right: 16px;
   bottom: 16px;
   display: flex;
-  gap: 8px;
-  z-index: 3;
-}
-.hud-item {
-  background: rgba(12, 17, 32, 0.7);
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px 14px;
+  padding: 8px 14px;
+  border-radius: 12px;
+  background: rgba(12, 17, 32, 0.78);
   backdrop-filter: blur(8px);
   border: 1px solid var(--ib-space-border);
-  border-radius: 9px;
-  padding: 6px 11px;
+  pointer-events: none;
+  z-index: 3;
+}
+.bar-stats {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 16px;
+}
+.bar-stat {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 5px;
   font-size: 11px;
   color: var(--ib-space-ink-3);
+  white-space: nowrap;
 }
-.hud-item b {
-  display: block;
-  font-size: 14px;
+.bar-stat b {
+  font-size: 13px;
   color: var(--ib-space-ink);
   font-weight: 700;
+  font-family: 'JetBrains Mono', Consolas, monospace;
 }
-.hud-item--warn {
-  border-color: rgba(245, 165, 36, 0.4);
-}
-.hud-item--warn b {
+.bar-stat--warn b {
   color: var(--ib-amber);
+}
+.bar-sep {
+  width: 1px;
+  align-self: stretch;
+  background: var(--ib-space-border);
+}
+.bar-coord {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12px;
+  font-family: 'JetBrains Mono', Consolas, monospace;
+  color: var(--ib-green);
+  white-space: nowrap;
+}
+.bar-coord span {
+  color: var(--ib-space-ink);
+}
+.bar-coord--idle {
+  color: var(--ib-space-ink-3);
+}
+.bar-coord--idle span {
+  color: var(--ib-space-ink-3);
+  font-family: inherit;
+}
+@media (max-width: 720px) {
+  .bar-sep {
+    display: none;
+  }
+  .bar-coord {
+    margin-left: 0;
+    flex-basis: 100%;
+  }
+}
+
+/* ---------- 坐标拾取列表 ---------- */
+.pick-list {
+  margin-top: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 240px;
+  overflow-y: auto;
+}
+.pick-item {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  background: rgba(122, 144, 210, 0.07);
+  border: 1px solid var(--ib-space-border);
+  border-radius: 9px;
+  padding: 6px 8px;
+}
+.pick-item__idx {
+  flex-shrink: 0;
+  min-width: 22px;
+  height: 22px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 7px;
+  background: rgba(23, 201, 138, 0.16);
+  border: 1px solid rgba(23, 201, 138, 0.35);
+  color: var(--ib-green);
+  font-size: 11px;
+  font-weight: 700;
+}
+.pick-item__body {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.pick-item__ll {
+  font-size: 11.5px;
+  color: var(--ib-space-ink);
+  font-family: 'JetBrains Mono', Consolas, monospace;
+  white-space: nowrap;
+}
+.pick-item__h {
+  font-size: 11px;
+  color: var(--ib-space-ink-3);
+  font-family: 'JetBrains Mono', Consolas, monospace;
+  white-space: nowrap;
+}
+.pick-item .el-button {
+  flex-shrink: 0;
+  padding: 4px;
+  height: auto;
+  color: var(--ib-space-ink-3);
+}
+.pick-item .el-button:hover {
+  color: var(--ib-green);
+}
+.pick-empty {
+  margin-top: 8px;
+}
+.pick-actions {
+  margin-top: 10px;
 }
 
 /* ---------- 控制面板 ---------- */
